@@ -2,7 +2,7 @@
 
 from pathlib import Path
 
-from ..chunker import TurnChunk, merge_short_turns
+from ..chunker import TurnChunk, to_chunks
 from ..cleaner import clean_text
 from ..config import SIMILARITY_THRESHOLD, is_excluded, is_excluded_session
 from ..db import transaction
@@ -33,7 +33,7 @@ def _build_chunks(transcript_path: str | Path) -> list[TurnChunk]:
         )
         for p in pairs
     ]
-    return merge_short_turns(cleaned)
+    return to_chunks(cleaned)
 
 
 def save_session(
@@ -83,11 +83,12 @@ def _find_similar(
     embedding: list[float],
     project_path: str | None,
 ) -> Memory | None:
-    """同一project_path内で類似度がSIMILARITY_THRESHOLD以上のメモリを返す。"""
-    candidate_ids = search_vec(embedding, limit=5)
+    """同一project_path内で類似度がSIMILARITY_THRESHOLD以上のメモリを返す。
+    KNNの段階でscopeを適用し、他プロジェクトが上位を占めても検出漏れしない。"""
+    scope = SearchScope.of(project_path=project_path)
+    candidate_ids = search_vec(embedding, limit=5, scope=scope)
     if not candidate_ids:
         return None
-    scope = SearchScope.of(project_path=project_path)
     memories = fetch_memories_by_ids(candidate_ids, scope)
     if not memories:
         return None

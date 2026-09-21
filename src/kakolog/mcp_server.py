@@ -20,6 +20,9 @@ from .mokuroku.service.topics import list_tags as _mokuroku_list_tags
 from .mokuroku.service.topics import list_topics as _mokuroku_list_topics
 from .mokuroku.sync import lazy_sync as _mokuroku_lazy_sync
 from .repository import get_stats
+from .service import search_events as _search_events
+from .service.delete import delete_session as _delete_session
+from .service.delete import restore_session as _restore_session
 from .service.save import save_session
 from .service.search import search as _search
 
@@ -71,6 +74,92 @@ def stats() -> dict:
     """メモリの統計情報を返す。"""
     s = get_stats()
     return {"memories": s.memories, "sessions": s.sessions}
+
+
+@mcp.tool()
+async def search_conversations(
+    query: str,
+    session_id: str | None = None,
+    project_path: str | None = None,
+    include_sidechain: bool = False,
+    limit: int = 20,
+) -> list[dict]:
+    """過去セッションの発話 (user/assistant) を全文検索する。
+    エラーメッセージ等の完全一致 grep に向く (フレーズ一致)。"""
+    return await asyncio.to_thread(
+        _search_events.search_conversations,
+        query,
+        session_id,
+        project_path,
+        include_sidechain,
+        limit,
+    )
+
+
+@mcp.tool()
+async def search_tools(
+    query: str | None = None,
+    tool_name: str | None = None,
+    file_path: str | None = None,
+    session_id: str | None = None,
+    project_path: str | None = None,
+    limit: int = 20,
+) -> list[dict]:
+    """ツール実行 (tool_use/tool_result) を検索する。
+    Bash出力やコマンドの完全一致検索、tool_name/file_pathでの絞り込みに使う。"""
+    return await asyncio.to_thread(
+        _search_events.search_tools,
+        query,
+        tool_name,
+        file_path,
+        session_id,
+        project_path,
+        limit,
+    )
+
+
+@mcp.tool()
+async def search_files(
+    file_path: str | None = None,
+    query: str | None = None,
+    session_id: str | None = None,
+    project_path: str | None = None,
+    limit: int = 20,
+) -> list[dict]:
+    """ファイル編集履歴 (file_edit) を検索する。file_pathは部分一致。"""
+    return await asyncio.to_thread(
+        _search_events.search_files,
+        file_path,
+        query,
+        session_id,
+        project_path,
+        limit,
+    )
+
+
+@mcp.tool()
+async def list_session_timeline(
+    session_id: str,
+    since: str | None = None,
+    limit: int = 100,
+) -> list[dict]:
+    """セッション内の全イベントを時系列順に返す。sinceはISO8601。"""
+    return await asyncio.to_thread(
+        _search_events.list_session_timeline, session_id, since, limit
+    )
+
+
+@mcp.tool()
+async def delete_session(session_id: str) -> dict:
+    """セッションの記録 (events/memories/session_meta) を削除し、再取込を止める。
+    mokurokuノートは残る (必要ならmokuroku_removeで個別削除)。"""
+    return await asyncio.to_thread(_delete_session, session_id)
+
+
+@mcp.tool()
+async def restore_session(session_id: str) -> dict:
+    """delete_sessionの取り消し。transcriptが残っていれば再取込で復元される。"""
+    return await asyncio.to_thread(_restore_session, session_id)
 
 
 @mcp.custom_route("/hook/save", methods=["POST"])
@@ -215,7 +304,8 @@ def exclude_list() -> list[str]:
 
 @mcp.tool()
 def exclude_add(path: str) -> list[str]:
-    """指定パス（前方一致）を保存除外リストに追加する。"""
+    """指定パス（前方一致）を保存除外リストに追加する。
+    非遡及: 以後の取込を止めるのみで、既存の記録は残る (削除はdelete_session)。"""
     return add_exclude_path(path)
 
 
@@ -227,6 +317,7 @@ def exclude_remove(path: str) -> list[str]:
 
 def _warmup():
     """初回リクエスト遅延を避けるためモデルとDBを先行初期化。"""
+    from .chunker import _get_tagger
     from .db import get_conn
     from .embedder import get_model
     from .mokuroku.db import get_conn as get_mokuroku_conn
@@ -234,13 +325,34 @@ def _warmup():
     get_model()
     get_conn()
     get_mokuroku_conn()
+    _get_tagger()
 
 
 def main():
+    from .config import is_pull_ingest_enabled
+    from .ingest.watcher import IngestManager
+
     print("[kakolog] Warming up...", file=sys.stderr)
     _warmup()
+    manager = None
+    if is_pull_ingest_enabled():
+        # fs watch は mcp.run() の前に起動する (watcher-first。初回キャッチアップは
+        # rescan スレッドが watcher 起動後に実行する)
+        manager = IngestManager()
+        manager.start()
+        print("[kakolog] pull ingest watcher started", file=sys.stderr)
+    else:
+        print(
+            "[kakolog] pull ingest disabled"
+            ' (enable with "pull_ingest": true in ~/.kakolog/config.json)',
+            file=sys.stderr,
+        )
     print(f"[kakolog] MCP server on {HOST}:{PORT}", file=sys.stderr)
-    mcp.run(transport="streamable-http")
+    try:
+        mcp.run(transport="streamable-http")
+    finally:
+        if manager is not None:
+            manager.stop()
 
 
 if __name__ == "__main__":

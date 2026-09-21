@@ -60,6 +60,7 @@ class MemoryToSave:
     embedding: list[float]
     project_path: str | None = None
     last_accessed_at: datetime | None = None
+    source_user_uuid: str | None = None
 
 
 def insert_memory(memory: MemoryToSave) -> int:
@@ -68,10 +69,10 @@ def insert_memory(memory: MemoryToSave) -> int:
     cursor = conn.execute(
         "INSERT INTO memories("
         "  session_id, user_turn, agent_turn,"
-        "  content, project_path,"
+        "  content, project_path, source_user_uuid,"
         "  created_at, last_accessed_at"
         ") VALUES ("
-        "  ?, ?, ?, ?, ?,"
+        "  ?, ?, ?, ?, ?, ?,"
         "  COALESCE(?, CURRENT_TIMESTAMP),"
         "  COALESCE(?, CURRENT_TIMESTAMP)"
         ")",
@@ -81,6 +82,7 @@ def insert_memory(memory: MemoryToSave) -> int:
             memory.agent_turn,
             memory.content,
             memory.project_path,
+            memory.source_user_uuid,
             ts,
             ts,
         ],
@@ -92,6 +94,68 @@ def insert_memory(memory: MemoryToSave) -> int:
         [memory_id, serialize_float32(memory.embedding)],
     )
     return memory_id
+
+
+def find_memory_id_by_source_uuid(source_user_uuid: str) -> tuple[int, str] | None:
+    """source_user_uuidをキーに (id, content) を返す。upsertのUPDATE先特定用。"""
+    row = (
+        get_conn()
+        .execute(
+            "SELECT id, content FROM memories WHERE source_user_uuid = ?",
+            [source_user_uuid],
+        )
+        .fetchone()
+    )
+    if row is None:
+        return None
+    return row[0], row[1]
+
+
+def update_memory_pair(
+    memory_id: int,
+    user_turn: str,
+    agent_turn: str,
+    content: str,
+    embedding: list[float],
+) -> None:
+    """会話ペアの本文差し替え + embedding再計算反映。
+    vec_memoriesはdelete+insertで同一トランザクション内で更新する。"""
+    conn = get_conn()
+    conn.execute(
+        "UPDATE memories SET user_turn = ?, agent_turn = ?, content = ? WHERE id = ?",
+        [user_turn, agent_turn, content, memory_id],
+    )
+    conn.execute("DELETE FROM vec_memories WHERE memory_id = ?", [memory_id])
+    conn.execute(
+        "INSERT INTO vec_memories(memory_id, embedding) VALUES (?, ?)",
+        [memory_id, serialize_float32(embedding)],
+    )
+
+
+def bind_source_uuid(memory_id: int, source_user_uuid: str) -> None:
+    """legacy行 (source_user_uuid=NULL) に起点uuidを紐付ける。"""
+    get_conn().execute(
+        "UPDATE memories SET source_user_uuid = ? WHERE id = ?"
+        " AND source_user_uuid IS NULL",
+        [source_user_uuid, memory_id],
+    )
+
+
+def delete_memories_by_session(session_id: str) -> int:
+    """セッションのmemories + vec_memoriesを削除する (delete_session用)。"""
+    conn = get_conn()
+    ids = [
+        r[0]
+        for r in conn.execute(
+            "SELECT id FROM memories WHERE session_id = ?", [session_id]
+        ).fetchall()
+    ]
+    if not ids:
+        return 0
+    placeholders = ",".join("?" * len(ids))
+    conn.execute(f"DELETE FROM vec_memories WHERE memory_id IN ({placeholders})", ids)
+    conn.execute(f"DELETE FROM memories WHERE id IN ({placeholders})", ids)
+    return len(ids)
 
 
 def get_existing_session_ids() -> set[str]:
@@ -157,16 +221,36 @@ def search_fts(
 def search_vec(
     embedding: list[float],
     limit: int = 50,
+    scope: SearchScope | None = None,
 ) -> list[int]:
-    """sqlite-vecでベクトル近傍検索を行いIDリストを返す。"""
-    rows = (
-        get_conn()
-        .execute(
+    """sqlite-vecでベクトル近傍検索を行いIDリストを返す。
+
+    scope指定時はKNN上位が他プロジェクトで占められても自スコープ内の
+    候補を拾えるよう、k を広めに取ってからスコープでフィルタする。"""
+    conn = get_conn()
+    if scope is None:
+        rows = conn.execute(
             "SELECT memory_id FROM vec_memories WHERE embedding MATCH ? AND k = ?",
             [serialize_float32(embedding), limit],
-        )
-        .fetchall()
+        ).fetchall()
+        return [r[0] for r in rows]
+
+    overfetch = max(limit * 20, 100)
+    sql = (
+        "SELECT vm.memory_id FROM vec_memories vm"
+        " JOIN memories m ON m.id = vm.memory_id"
+        " WHERE vm.embedding MATCH ? AND vm.k = ?"
     )
+    params: list = [serialize_float32(embedding), overfetch]
+    if scope.project_path is not None:
+        sql += " AND m.project_path = ?"
+        params.append(scope.project_path)
+    if scope.session_id is not None:
+        sql += " AND m.session_id = ?"
+        params.append(scope.session_id)
+    sql += " ORDER BY vm.distance LIMIT ?"
+    params.append(limit)
+    rows = conn.execute(sql, params).fetchall()
     return [r[0] for r in rows]
 
 

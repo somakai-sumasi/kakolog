@@ -39,9 +39,6 @@ class TurnChunk:
     timestamp: datetime | None = None
 
 
-SHORT_USER_THRESHOLD = 30
-MAX_MERGE_TURNS = 3
-AGENT_TRUNCATE_LEN = 200
 MIN_CHUNK_SIZE = 50
 WCOST_THRESHOLD = 6000  # これ以上のコストの名詞は「珍しい語」と判定
 
@@ -85,62 +82,18 @@ def _is_worth_saving(user_turn: str, agent_turn: str) -> bool:
     return True
 
 
-def merge_short_turns(
+def to_chunks(
     pairs: list[ConversationPair],
 ) -> list[TurnChunk]:
-    """短いuser_turnが連続する場合、U+A+U+A交互のまま統合する。
-
-    user_turn: 最初のユーザー発言（表示用）
-    agent_turn: 最後のagent応答（表示用）
-    content: U+A+U+A交互の全文（embedding・FTS用）
-    """
-    chunks: list[TurnChunk] = []
-    i = 0
-
-    while i < len(pairs):
-        p = pairs[i]
-        if not _is_worth_saving(p.user_turn, p.agent_turn):
-            i += 1
-            continue
-
-        if len(p.user_turn) <= SHORT_USER_THRESHOLD:
-            group = [p]
-            j = i + 1
-            while (
-                j < len(pairs)
-                and len(pairs[j].user_turn) <= SHORT_USER_THRESHOLD
-                and _is_worth_saving(pairs[j].user_turn, pairs[j].agent_turn)
-                and len(group) < MAX_MERGE_TURNS
-            ):
-                group.append(pairs[j])
-                j += 1
-
-            if len(group) > 1:
-                first_user = group[0].user_turn
-                last_agent = group[-1].agent_turn
-                parts = [
-                    _format_content(g.user_turn, g.agent_turn[:AGENT_TRUNCATE_LEN])
-                    for g in group
-                ]
-                chunks.append(
-                    TurnChunk(
-                        user_turn=first_user,
-                        agent_turn=last_agent,
-                        content="\n\n".join(parts),
-                        timestamp=p.timestamp,
-                    )
-                )
-                i = j
-                continue
-
-        chunks.append(
-            TurnChunk(
-                user_turn=p.user_turn,
-                agent_turn=p.agent_turn,
-                content=_format_content(p.user_turn, p.agent_turn),
-                timestamp=p.timestamp,
-            )
+    """1会話ペア = 1チャンクに変換する (merge廃止)。
+    相槌フィルタ (_is_worth_saving) は継続維持。"""
+    return [
+        TurnChunk(
+            user_turn=p.user_turn,
+            agent_turn=p.agent_turn,
+            content=_format_content(p.user_turn, p.agent_turn),
+            timestamp=p.timestamp,
         )
-        i += 1
-
-    return chunks
+        for p in pairs
+        if _is_worth_saving(p.user_turn, p.agent_turn)
+    ]

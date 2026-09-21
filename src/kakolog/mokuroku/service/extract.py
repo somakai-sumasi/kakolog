@@ -200,6 +200,28 @@ def _persist_notes(
     return saved, deduped
 
 
+def _run_stages(
+    conversation: str,
+    session_id: str,
+    root: Path,
+    embedder: Embedder,
+) -> ExtractionReport:
+    """会話テキスト→抽出→検証→embedding→保存の共通ステージ。"""
+    notes = _extract_notes(conversation)
+    if not notes:
+        return _report()
+
+    accepted, rejected = _validate_grounded(conversation, notes, embedder)
+    if not accepted:
+        return _report(extracted=len(notes), rejected=len(rejected))
+
+    embeddings = _embed_notes(accepted, embedder)
+    saved, deduped = _persist_notes(session_id, accepted, embeddings, root)
+    return _report(
+        extracted=len(notes), saved=saved, rejected=len(rejected), deduped=deduped
+    )
+
+
 def _run_extraction(
     transcript_path: str,
     session_id: str,
@@ -221,19 +243,32 @@ def _run_extraction(
     if conversation is None:
         return _report()
 
-    notes = _extract_notes(conversation)
-    if not notes:
+    return _run_stages(conversation, session_id, root, embedder)
+
+
+def extract_and_save_from_text(
+    session_id: str,
+    conversation: str,
+    root: Path | None = None,
+    embedder: Embedder | None = None,
+) -> ExtractionReport:
+    """レンダリング済み会話テキストから抽出する (pull型アイドル検知経路)。
+
+    除外・sidechain・削除済みのフィルタは events 再構成の段階で適用済みの
+    前提なので、ここでは除外判定を行わない。"""
+    if root is None:
+        root = _config.ROOT_DIR
+    embedder = embedder or get_default_embedder()
+    conversation = conversation.strip()
+    if not conversation:
         return _report()
-
-    accepted, rejected = _validate_grounded(conversation, notes, embedder)
-    if not accepted:
-        return _report(extracted=len(notes), rejected=len(rejected))
-
-    embeddings = _embed_notes(accepted, embedder)
-    saved, deduped = _persist_notes(session_id, accepted, embeddings, root)
-    return _report(
-        extracted=len(notes), saved=saved, rejected=len(rejected), deduped=deduped
-    )
+    try:
+        report = _run_stages(conversation, session_id, root, embedder)
+    except Exception as e:  # noqa: BLE001 — ingest スレッドを絶対に落とさない
+        logger.exception("mokuroku extract (events): unexpected error")
+        report = _report(error=f"{type(e).__name__}: {e}")
+    _write_status(report, session_id, "<events>")
+    return report
 
 
 def extract_and_save(

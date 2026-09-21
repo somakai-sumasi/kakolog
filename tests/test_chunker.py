@@ -145,3 +145,31 @@ class TestBuildChunks:
         assert isinstance(chunks, list)
         for chunk in chunks:
             assert isinstance(chunk, TurnChunk)
+
+
+class TestToChunks:
+    def test_one_pair_one_chunk(self):
+        from kakolog.chunker import to_chunks
+        from kakolog.models import ConversationPair
+
+        pairs = [
+            ConversationPair(
+                user_turn="短い質問だけど内容のあるもの",
+                agent_turn="こちらは十分な長さのある回答本文です。merge されずに独立チャンクになります。",
+            ),
+            ConversationPair(
+                user_turn="OK",  # 相槌はフィルタされる
+                agent_turn="了解",
+            ),
+            ConversationPair(
+                user_turn="次の質問です。FTS5のtrigramについて",
+                agent_turn="trigram tokenizerは3文字単位で部分一致検索ができます。",
+            ),
+        ]
+        chunks = to_chunks(pairs)
+        # merge されず 1ペア=1チャンク (相槌ペアは除外)
+        assert len(chunks) == 2
+        assert chunks[0].content == (
+            f"U: {pairs[0].user_turn}\nA: {pairs[0].agent_turn}"
+        )
+        assert chunks[1].user_turn == pairs[2].user_turn

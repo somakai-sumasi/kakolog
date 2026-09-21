@@ -1,6 +1,7 @@
 """ハイブリッド検索: FTS5キーワード + vecベクトル → RRF統合 × 時間減衰 → MMR多様性"""
 
 import re
+import sqlite3
 from datetime import datetime, timezone
 
 import numpy as np
@@ -174,7 +175,11 @@ def search(
         final = deduped[:limit]
 
     hit_memories = [m for m in memories if m.id in {r.id for r in final}]
-    with transaction():
-        touch_memories(hit_memories)
+    try:
+        with transaction():
+            touch_memories(hit_memories)
+    except sqlite3.OperationalError:
+        # SQLITE_BUSY はベストエフォート: 検索失敗に伝播させず、アクセス記録だけ諦める
+        pass
 
     return final

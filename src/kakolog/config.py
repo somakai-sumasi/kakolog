@@ -62,6 +62,15 @@ def is_excluded(project_path: str | None) -> bool:
     return False
 
 
+def is_pull_ingest_enabled() -> bool:
+    """pull型インジェスト (fs watch daemon) の有効フラグ。
+
+    カットオーバー (docs/pull-ingest-design.md 5章) までは false のままにし、
+    サーバー再起動で移行前に取込が始まる事故を防ぐ。
+    有効化: ~/.kakolog/config.json に "pull_ingest": true を追加して再起動。"""
+    return bool(_load().get("pull_ingest", False))
+
+
 _EXCLUDED_ENTRYPOINTS = frozenset({"sdk-cli"})
 _EXCLUDED_PATH_PARTS = frozenset({"subagents"})
 
