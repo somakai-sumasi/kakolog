@@ -41,17 +41,25 @@ def is_extraction_due(
     )
 
 
-def _render_conversation(rows) -> str:
-    """user/assistant イベント列を抽出LLM入力に整形する (USER:/ASSISTANT: 形式)。"""
+def _render_conversation(rows) -> tuple[str, int | None]:
+    """user/assistant イベント列を抽出LLM入力に整形する (USER:/ASSISTANT: 形式)。
+
+    (テキスト, レンダリングに実際に含めた最後の events.id) を返す。
+    末尾の user のみ (assistant 未応答) のペアは含めないため、境界を
+    そこまで進めず次回の抽出対象として残せる。"""
     parts: list[str] = []
     current_user: list[str] = []
     current_agent: list[str] = []
+    pair_last_id: int | None = None
+    last_included_id: int | None = None
 
     def flush():
+        nonlocal last_included_id
         if current_user and current_agent:
             parts.append(
                 f"USER: {' '.join(current_user)}\nASSISTANT: {' '.join(current_agent)}"
             )
+            last_included_id = pair_last_id
         current_user.clear()
         current_agent.clear()
 
@@ -60,11 +68,13 @@ def _render_conversation(rows) -> str:
             if current_agent:
                 flush()
             current_user.append(row["text"])
+            pair_last_id = row["id"]
         else:
             if current_user:
                 current_agent.append(row["text"])
+                pair_last_id = row["id"]
     flush()
-    return "\n\n".join(parts)
+    return "\n\n".join(parts), last_included_id
 
 
 def run_extraction(session_id: str) -> bool:
@@ -84,9 +94,8 @@ def run_extraction(session_id: str) -> bool:
     )
     if not rows:
         return False
-    max_event_id = max(r["id"] for r in rows)
-    conversation = _render_conversation(rows)
-    if not conversation:
+    conversation, last_included_id = _render_conversation(rows)
+    if not conversation or last_included_id is None:
         # ペアが完結していない (user のみ等)。境界は動かさず次回に持ち越す
         with transaction():
             ev_repo.set_mokuroku_attempt(session_id)
@@ -95,11 +104,14 @@ def run_extraction(session_id: str) -> bool:
     report = extract_and_save_from_text(session_id, conversation)
     with transaction():
         if report.error:
-            # 失敗時は再試行間隔だけ記録し、境界は前進させない
+            # 失敗時のみ再試行間隔を記録する (バックオフは失敗時限定。
+            # 成功時に記録すると次の新規ペア抽出まで6時間遅延してしまう)
             ev_repo.set_mokuroku_attempt(session_id)
         else:
-            ev_repo.set_mokuroku_boundary(session_id, max_event_id)
-            ev_repo.set_mokuroku_attempt(session_id)
+            # 境界は「レンダリングに含めた最後のイベント」まで前進させる。
+            # 末尾の未完結 user を通過させると次回 assistant だけが
+            # fetch されペアが恒久的に抽出漏れするため
+            ev_repo.set_mokuroku_boundary(session_id, last_included_id)
     logger.info(
         "mokuroku idle extract: session=%s saved=%s error=%s",
         session_id,

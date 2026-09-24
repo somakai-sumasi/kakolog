@@ -258,6 +258,30 @@ def quarantine_line(
     )
 
 
+def list_failures(transcript_path: str | None = None) -> list[sqlite3.Row]:
+    sql = (
+        "SELECT id, transcript_path, byte_offset, raw_line, error, retried"
+        " FROM ingest_failures"
+    )
+    params: list = []
+    if transcript_path is not None:
+        sql += " WHERE transcript_path = ?"
+        params.append(transcript_path)
+    sql += " ORDER BY id"
+    return get_conn().execute(sql, params).fetchall()
+
+
+def delete_failure(failure_id: int) -> None:
+    get_conn().execute("DELETE FROM ingest_failures WHERE id = ?", [failure_id])
+
+
+def mark_failure_retried(failure_id: int, error: str) -> None:
+    get_conn().execute(
+        "UPDATE ingest_failures SET retried = retried + 1, error = ? WHERE id = ?",
+        [error, failure_id],
+    )
+
+
 # --- events 検索 ---
 
 
@@ -312,10 +336,10 @@ def search_events(
         sql += " WHERE " + " AND ".join(where)
     sql += " ORDER BY e.timestamp DESC, e.id DESC LIMIT ?"
     params.append(limit)
-    try:
-        rows = conn.execute(sql, params).fetchall()
-    except sqlite3.OperationalError:
+    if query and len(query) < 3:
+        # trigram tokenizer は3文字未満のフレーズにマッチしない
         return []
+    rows = conn.execute(sql, params).fetchall()
     return [_event_row_to_dict(r) for r in rows]
 
 
@@ -332,8 +356,10 @@ def list_session_timeline(
     )
     params: list = [session_id]
     if since is not None:
+        # 保存値は UTC ("+00:00") のISO文字列なので、比較値も UTC に正規化する
+        # (naive な入力はローカル時刻とみなす)
         sql += " AND timestamp >= ?"
-        params.append(since.isoformat())
+        params.append(since.astimezone(timezone.utc).isoformat())
     sql += " ORDER BY timestamp, id LIMIT ?"
     params.append(limit)
     rows = get_conn().execute(sql, params).fetchall()
@@ -398,25 +424,26 @@ def find_last_user_uuid_before(session_id: str, before_event_id: int) -> str | N
     return row["source_uuid"] if row else None
 
 
-def min_event_id_of_source(session_id: str, source_uuid: str) -> int | None:
-    row = (
-        get_conn()
-        .execute(
-            "SELECT MIN(id) FROM events WHERE session_id = ? AND source_uuid = ?",
-            [session_id, source_uuid],
-        )
-        .fetchone()
-    )
-    return row[0]
+def _belongs_to_root(session_id: str, parent_uuid: str | None, root_uuid: str) -> bool:
+    """assistantイベントのparent鎖が起点userに属するかを検証する。
+
+    別branch (再生成等) のassistantが同区間に混入するのを防ぐ。
+    鎖が途切れて判定不能な場合は本流とみなして含める。"""
+    root = resolve_root_user_uuid(session_id, parent_uuid)
+    return root is None or root == root_uuid
 
 
 def reconstruct_pair(
-    session_id: str, root_user_uuid: str
+    session_id: str,
+    root_user_uuid: str,
+    exclude_source_uuid: str | None = None,
 ) -> tuple[str, str, datetime | None] | None:
     """起点userのuuidから (user_text, agent_text, user_timestamp) をeventsから再構成する。
 
     agent側はプロセス内bufferに依存せず、次のuser_messageまでの
-    assistant_messageを全て結合する (daemon再起動しても復元可能)。"""
+    assistant_messageのうち起点userに属するものを結合する (daemon再起動しても復元可能)。
+    exclude_source_uuid は「これから挿入するレコード」を除外するために使う
+    (呼び出し側がin-memoryのテキストを結合し、単一トランザクションで書く)。"""
     conn = get_conn()
     user_rows = conn.execute(
         "SELECT id, text, timestamp FROM events"
@@ -438,7 +465,7 @@ def reconstruct_pair(
     ).fetchone()[0]
 
     sql = (
-        "SELECT text FROM events"
+        "SELECT text, source_uuid, parent_uuid FROM events"
         " WHERE session_id = ? AND type = 'assistant_message'"
         " AND is_sidechain = 0 AND id > ?"
     )
@@ -446,22 +473,42 @@ def reconstruct_pair(
     if next_user is not None:
         sql += " AND id < ?"
         params.append(next_user)
+    if exclude_source_uuid is not None:
+        sql += " AND source_uuid != ?"
+        params.append(exclude_source_uuid)
     sql += " ORDER BY id"
     agent_rows = conn.execute(sql, params).fetchall()
-    agent_text = "\n\n".join(r["text"] for r in agent_rows if r["text"])
+
+    verified: dict[str, bool] = {}
+    parts: list[str] = []
+    for r in agent_rows:
+        if not r["text"]:
+            continue
+        uuid = r["source_uuid"]
+        if uuid not in verified:
+            verified[uuid] = _belongs_to_root(
+                session_id, r["parent_uuid"], root_user_uuid
+            )
+        if verified[uuid]:
+            parts.append(r["text"])
+    agent_text = "\n\n".join(parts)
     return user_text, agent_text, user_ts
 
 
 def fetch_conversation_events(
     session_id: str, after_event_id: int | None = None
 ) -> list[sqlite3.Row]:
-    """mokuroku抽出入力用。境界以降のuser/assistant本文イベントを時系列で返す。"""
+    """mokuroku抽出入力用。境界以降のuser/assistant本文イベントを時系列で返す。
+    compact summaryのuser_messageはユーザー発話ではないため除外する。"""
+    from .ingest.parser import COMPACT_SUMMARY_MARKER
+
     sql = (
         "SELECT id, type, text FROM events"
         " WHERE session_id = ? AND type IN ('user_message', 'assistant_message')"
         " AND is_sidechain = 0 AND text != ''"
+        " AND (payload_json IS NULL OR payload_json != ?)"
     )
-    params: list = [session_id]
+    params: list = [session_id, COMPACT_SUMMARY_MARKER]
     if after_event_id is not None:
         sql += " AND id > ?"
         params.append(after_event_id)
@@ -470,14 +517,31 @@ def fetch_conversation_events(
 
 
 def has_complete_pair_after(session_id: str, after_event_id: int | None) -> bool:
-    """境界以降に assistant text を含む完結した会話ペアがあるか (mokurokuトリガー条件)。"""
+    """境界以降に「user発話 → assistant text」の完結ペアがあるか (mokurokuトリガー条件)。
+
+    assistant単独 (境界前のuserへの続き発話) では発火させない。
+    抽出入力に user が含まれず空レンダリングを繰り返すのを防ぐ。"""
+    from .ingest.parser import COMPACT_SUMMARY_MARKER
+
     row = (
         get_conn()
         .execute(
-            "SELECT 1 FROM events"
-            " WHERE session_id = ? AND type = 'assistant_message'"
-            " AND is_sidechain = 0 AND text != '' AND id > ? LIMIT 1",
-            [session_id, after_event_id or 0],
+            "SELECT 1 FROM events a"
+            " WHERE a.session_id = ? AND a.type = 'assistant_message'"
+            " AND a.is_sidechain = 0 AND a.text != '' AND a.id > ?"
+            " AND EXISTS ("
+            "   SELECT 1 FROM events u"
+            "   WHERE u.session_id = a.session_id AND u.type = 'user_message'"
+            "   AND u.is_sidechain = 0 AND u.text != ''"
+            "   AND (u.payload_json IS NULL OR u.payload_json != ?)"
+            "   AND u.id > ? AND u.id < a.id"
+            " ) LIMIT 1",
+            [
+                session_id,
+                after_event_id or 0,
+                COMPACT_SUMMARY_MARKER,
+                after_event_id or 0,
+            ],
         )
         .fetchone()
     )

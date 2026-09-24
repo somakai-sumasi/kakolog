@@ -17,7 +17,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 from .. import events_repository as ev_repo
-from ..chunker import to_chunks
+from ..chunker import TurnChunk, to_chunks
 from ..cleaner import clean_text
 from ..config import is_excluded
 from ..db import transaction
@@ -270,30 +270,17 @@ def _process_record(
     if parsed.kind == "drop":
         return
 
-    if parsed.kind == "ai_title":
-        with transaction():
-            if not ev_repo.is_tombstoned(state.session_id) and not _is_excluded_state(
-                state
-            ):
-                ev_repo.upsert_session_meta(state.session_id, ai_title=parsed.ai_title)
-        return
-
-    # kind == "events"
     _inherit_context_parsed(state, parsed)
 
     if state.cwd is None:
-        # cwd 未確定。保留 buffer に積み、確定後にまとめて処理する
+        # cwd 未確定のうちは除外判定できない。ai-title 含め保留 buffer に積み、
+        # 確定後にまとめて処理する (除外セッションの session_meta 残留を防ぐ)
         state.pending.append(parsed)
         if len(state.pending) > PENDING_BUFFER_LIMIT:
             _flush_pending_as_skipped(state, result)
         return
 
-    if state.pending:
-        pending = state.pending
-        state.pending = []
-        for p in pending:
-            _ingest_one(state, p, result, skip_memories=not state.boundary_passed)
-
+    _flush_pending(state, result)
     _ingest_one(
         state,
         parsed,
@@ -304,10 +291,21 @@ def _process_record(
         state.boundary_passed = True
 
 
+def _flush_pending(state: _SessionState, result: IngestResult) -> None:
+    if not state.pending:
+        return
+    pending = state.pending
+    state.pending = []
+    for p in pending:
+        _ingest_one(state, p, result, skip_memories=not state.boundary_passed)
+
+
 def _inherit_context_parsed(state: _SessionState, parsed: ParsedRecord) -> None:
-    if state.cwd is None and parsed.cwd:
+    # cwd / entrypoint は「直近に確定した値」を継承する (セッション途中の
+    # cd による除外プロジェクト移動にも record 単位で追従する)
+    if parsed.cwd:
         state.cwd = parsed.cwd
-    if state.entrypoint is None and parsed.entrypoint:
+    if parsed.entrypoint:
         state.entrypoint = parsed.entrypoint
     if state.first_timestamp is None and parsed.timestamp:
         state.first_timestamp = parsed.timestamp
@@ -351,6 +349,12 @@ def _ingest_one(
         _advance_only(state, parsed, result)
         return
 
+    if parsed.kind == "ai_title":
+        with transaction():
+            if not ev_repo.is_tombstoned(session_id):
+                ev_repo.upsert_session_meta(session_id, ai_title=parsed.ai_title)
+        return
+
     events = list(parsed.events)
     if state.force_sidechain:
         from dataclasses import replace
@@ -359,6 +363,11 @@ def _ingest_one(
 
     # tool_result の tool_name 補完 (対応する tool_use から引く)
     events = [_fill_tool_name(session_id, e) for e in events]
+
+    # memories の準備 (再構成 + embedding 計算) はトランザクションの外で行い、
+    # 書込み本体は events insert + memories upsert + cursor UPDATE を
+    # 単一トランザクションにまとめる (レコード単位のコミット粒度)
+    mem_prep = None if skip_memories else _prepare_pair_memory(session_id, events)
 
     with transaction():
         if ev_repo.is_tombstoned(session_id):
@@ -375,36 +384,10 @@ def _ingest_one(
                 first_timestamp=state.first_timestamp,
             )
             state.meta_written = True
+        if mem_prep is not None and _apply_pair_memory(session_id, mem_prep, state.cwd):
+            result.memories_upserted += 1
         if parsed.uuid:
             ev_repo.advance_cursor(session_id, parsed.uuid, state.transcript_path)
-
-    if skip_memories:
-        return
-
-    # assistant のテキスト応答検知 → memories upsert (別トランザクション。
-    # embedding 計算をトランザクションの外に出すため)
-    assistant_texts = [
-        e
-        for e in events
-        if e.type == "assistant_message" and not e.is_sidechain and e.text.strip()
-    ]
-    if not assistant_texts:
-        return
-    root_uuid = ev_repo.resolve_root_user_uuid(
-        session_id, assistant_texts[0].parent_uuid
-    )
-    if root_uuid is None:
-        # parentUuid の鎖が events 行を生まないレコード (thinking のみの
-        # assistant 等) で途切れた場合は追記順で直近 user に落とす
-        anchor_id = ev_repo.min_event_id_of_source(
-            session_id, assistant_texts[0].source_uuid
-        )
-        if anchor_id is not None:
-            root_uuid = ev_repo.find_last_user_uuid_before(session_id, anchor_id)
-    if root_uuid is None:
-        return
-    if _upsert_pair_memory(session_id, root_uuid, state.cwd):
-        result.memories_upserted += 1
 
 
 def _fill_tool_name(session_id: str, event):
@@ -434,18 +417,12 @@ def _advance_only(
 
 
 def _tombstone_if_ingested(session_id: str) -> None:
-    """sdk-cli 後判明時: 先行して取り込んだ events / memories / session_meta を削除。"""
+    """sdk-cli 後判明時: 先行して取り込んだ events / memories / session_meta を削除。
+    session_meta のみ (ai-title 先行) のケースも掃除するため、無条件に削除する。"""
     from ..db import get_conn
 
     with transaction():
         if ev_repo.is_tombstoned(session_id):
-            return
-        row = (
-            get_conn()
-            .execute("SELECT 1 FROM events WHERE session_id = ? LIMIT 1", [session_id])
-            .fetchone()
-        )
-        if row is None:
             return
         get_conn().execute("DELETE FROM events WHERE session_id = ?", [session_id])
         delete_memories_by_session(session_id)
@@ -456,20 +433,45 @@ def _tombstone_if_ingested(session_id: str) -> None:
         logger.info("ingest: tombstoned sdk-cli session %s", session_id)
 
 
-def _upsert_pair_memory(
-    session_id: str, root_uuid: str, project_path: str | None
-) -> bool:
-    """events から会話ペアを再構成し、起点 user uuid をキーに upsert する。
+@dataclass(frozen=True)
+class _MemPrep:
+    root_uuid: str
+    chunk: TurnChunk
+    embedding: list[float]
 
-    - あれば UPDATE (本文差し替え + embedding 再計算)
-    - なければ完全一致 safety net → 類似スキップ → INSERT
-    - UPDATE 対象が無ければ INSERT 扱いにして _find_similar を再実行する
-      (暫定 insert が類似スキップされた後の続き発話でも収束する)
-    """
-    pair = ev_repo.reconstruct_pair(session_id, root_uuid)
+
+def _prepare_pair_memory(session_id: str, events: list) -> _MemPrep | None:
+    """assistant のテキスト応答から memories upsert の材料を準備する。
+
+    起点 user は parentUuid 遡及で決定し、鎖が events 行を生まないレコード
+    (thinking のみの assistant 等) で途切れた場合は追記順で直近 user に落とす。
+    ペア本文は DB の events (現レコードを除く) + in-memory の現イベントで
+    再構成し、embedding までトランザクションの外で計算する。"""
+    assistant_texts = [
+        e
+        for e in events
+        if e.type == "assistant_message" and not e.is_sidechain and e.text.strip()
+    ]
+    if not assistant_texts:
+        return None
+    current_uuid = assistant_texts[0].source_uuid
+    root_uuid = ev_repo.resolve_root_user_uuid(
+        session_id, assistant_texts[0].parent_uuid
+    )
+    if root_uuid is None:
+        root_uuid = ev_repo.find_last_user_uuid_before(session_id, 2**62)
+    if root_uuid is None:
+        return None
+
+    pair = ev_repo.reconstruct_pair(
+        session_id, root_uuid, exclude_source_uuid=current_uuid
+    )
     if pair is None:
-        return False
-    user_text, agent_text, user_ts = pair
+        return None
+    user_text, agent_db_text, user_ts = pair
+    current_text = "\n\n".join(e.text for e in assistant_texts if e.text.strip())
+    agent_text = f"{agent_db_text}\n\n{current_text}" if agent_db_text else current_text
+
     cleaned = ConversationPair(
         user_turn=clean_text(user_text),
         agent_turn=clean_text(agent_text),
@@ -477,49 +479,93 @@ def _upsert_pair_memory(
     )
     chunks = to_chunks([cleaned])
     if not chunks:
-        return False
+        return None
     chunk = chunks[0]
 
     existing = find_memory_id_by_source_uuid(root_uuid)
     if existing is not None and existing[1] == chunk.content:
-        return False  # 内容不変 (再読込時の冪等パス)
+        return None  # 内容不変 (再読込時の冪等パス)
 
-    # embedding はトランザクションの外で計算する
     embedding = embed_documents([chunk.content])[0]
+    return _MemPrep(root_uuid=root_uuid, chunk=chunk, embedding=embedding)
 
-    with transaction():
-        if ev_repo.is_tombstoned(session_id):
-            return False
-        existing = find_memory_id_by_source_uuid(root_uuid)
-        if existing is not None:
-            update_memory_pair(
-                existing[0],
-                chunk.user_turn,
-                chunk.agent_turn,
-                chunk.content,
-                embedding,
-            )
-            return True
 
-        exact = find_memory_by_content(chunk.content, project_path)
-        if exact is not None:
-            # 移行期 safety net: legacy 行に起点 uuid を紐付けて以後の upsert 先にする
-            bind_source_uuid(exact.id, root_uuid)
+def _apply_pair_memory(
+    session_id: str, prep: _MemPrep, project_path: str | None
+) -> bool:
+    """準備済みのペアを起点 user uuid をキーに upsert する。呼び出し側の
+    トランザクション内で実行すること (events insert / cursor UPDATE と同一TX)。
+
+    - あれば UPDATE (本文差し替え + embedding 再計算済みを反映)
+    - なければ完全一致 safety net → 類似スキップ → INSERT
+    - UPDATE 対象が無ければ INSERT 扱いにして _find_similar を再実行する
+      (暫定 insert が類似スキップされた後の続き発話でも収束する)
+    """
+    chunk = prep.chunk
+    existing = find_memory_id_by_source_uuid(prep.root_uuid)
+    if existing is not None:
+        if existing[1] == chunk.content:
             return False
-        similar = _find_similar(embedding, project_path)
-        if similar is not None:
-            touch_memories([similar])
-            return False
-        insert_memory(
-            MemoryToSave(
-                session_id=session_id,
-                user_turn=chunk.user_turn,
-                agent_turn=chunk.agent_turn,
-                content=chunk.content,
-                embedding=embedding,
-                project_path=project_path,
-                last_accessed_at=chunk.timestamp,
-                source_user_uuid=root_uuid,
-            )
+        update_memory_pair(
+            existing[0],
+            chunk.user_turn,
+            chunk.agent_turn,
+            chunk.content,
+            prep.embedding,
         )
         return True
+
+    exact = find_memory_by_content(chunk.content, project_path)
+    if exact is not None:
+        # 移行期 safety net。uuid の紐付けは同一 session の legacy 行に限る
+        # (別 session の記憶を後続 UPDATE で上書きしないため)
+        if exact.session_id == session_id:
+            bind_source_uuid(exact.id, prep.root_uuid)
+        return False
+    similar = _find_similar(prep.embedding, project_path)
+    if similar is not None:
+        touch_memories([similar])
+        return False
+    insert_memory(
+        MemoryToSave(
+            session_id=session_id,
+            user_turn=chunk.user_turn,
+            agent_turn=chunk.agent_turn,
+            content=chunk.content,
+            embedding=prep.embedding,
+            project_path=project_path,
+            last_accessed_at=chunk.timestamp,
+            source_user_uuid=prep.root_uuid,
+        )
+    )
+    return True
+
+
+def retry_failures(transcript_path: str | None = None) -> dict:
+    """ingest_failures の隔離レコードを現行 parser で再処理する (parser 修正後の運用用)。
+
+    成功した行は events に挿入して隔離行を削除する。失敗は retried を加算して残す。
+    memories 層は対象外 (必要なら cursor リセット + 再取込で対応)。"""
+    processed = succeeded = 0
+    for row in ev_repo.list_failures(transcript_path):
+        processed += 1
+        session_id = Path(row["transcript_path"]).stem
+        try:
+            rec = json.loads(row["raw_line"])
+            parsed = parse_record(rec, fallback_ts=datetime.now(timezone.utc))
+        except (json.JSONDecodeError, ValueError) as e:
+            with transaction():
+                ev_repo.mark_failure_retried(row["id"], str(e))
+            continue
+        if (parsed.cwd and is_excluded(parsed.cwd)) or (
+            parsed.entrypoint in EXCLUDED_ENTRYPOINTS
+        ):
+            with transaction():
+                ev_repo.delete_failure(row["id"])
+            continue
+        with transaction():
+            if parsed.kind == "events" and not ev_repo.is_tombstoned(session_id):
+                ev_repo.insert_events(session_id, list(parsed.events))
+            ev_repo.delete_failure(row["id"])
+        succeeded += 1
+    return {"processed": processed, "succeeded": succeeded}

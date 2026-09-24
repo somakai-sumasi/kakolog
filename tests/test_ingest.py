@@ -550,3 +550,237 @@ class TestBoundarySelection:
         write_jsonl(path, records)
         result = ingest_transcript(str(path))
         assert result.memories_upserted == 1
+
+
+class TestReviewFixes:
+    """Codex / Fable レビュー指摘の回帰テスト。"""
+
+    def test_tx_depth_not_leaked_on_begin_failure(self, db_conn):
+        import sqlite3
+
+        from kakolog import db
+
+        class FailingBeginConn:
+            def execute(self, sql, *args):
+                if sql == "BEGIN IMMEDIATE":
+                    raise sqlite3.OperationalError("database is locked")
+                return db_conn.execute(sql, *args)
+
+        with patch.object(db, "get_conn", return_value=FailingBeginConn()):
+            with pytest.raises(sqlite3.OperationalError):
+                with db.transaction():
+                    pass
+        assert db._local.tx_depth == 0
+        # 以後の transaction が正常に BEGIN/commit されること
+        with db.transaction():
+            db_conn.execute(
+                "INSERT INTO session_meta(session_id, last_indexed_at)"
+                " VALUES ('recover', '2026-01-01T00:00:00+00:00')"
+            )
+        assert (
+            db_conn.execute(
+                "SELECT COUNT(*) FROM session_meta WHERE session_id='recover'"
+            ).fetchone()[0]
+            == 1
+        )
+
+    def test_exact_match_other_session_not_bound(
+        self, db_conn, tmp_path, tmp_config, mock_embed
+    ):
+        """本文完全一致のlegacy行が別sessionのものならuuidを紐付けず、
+        続き発話のUPDATEが他sessionの記憶を上書きしない。"""
+        from kakolog.ingest.service import ingest_transcript
+
+        user = "SQLiteでFTS5のtrigram tokenizerを使う方法を教えて"
+        agent = "CREATE VIRTUAL TABLEでtokenize='trigram'を指定します。"
+        legacy_content = f"U: {user}\nA: {agent}"
+        db_conn.execute(
+            "INSERT INTO memories(session_id, user_turn, agent_turn, content, project_path)"
+            " VALUES ('other-sess', ?, ?, ?, '/proj')",
+            [user, agent, legacy_content],
+        )
+
+        path = tmp_path / "sess1.jsonl"
+        records = [
+            user_rec("u1", user),
+            assistant_rec("a1", [text_block(agent)], "u1"),
+        ]
+        write_jsonl(path, records)
+        ingest_transcript(str(path))
+
+        # 完全一致safety netでinsertはスキップ、ただしuuidは紐付けない
+        rows = db_conn.execute(
+            "SELECT session_id, source_user_uuid FROM memories"
+        ).fetchall()
+        assert len(rows) == 1
+        assert rows[0]["source_user_uuid"] is None
+
+        # 続き発話 → 他sessionの行はUPDATEされず、新規行がinsertされる
+        records.append(
+            assistant_rec(
+                "a2", [text_block("補足: trigramは部分一致に強いです。")], "a1"
+            )
+        )
+        write_jsonl(path, records)
+        ingest_transcript(str(path))
+        legacy = db_conn.execute(
+            "SELECT content FROM memories WHERE session_id = 'other-sess'"
+        ).fetchone()
+        assert legacy["content"] == legacy_content
+        assert (
+            db_conn.execute(
+                "SELECT COUNT(*) FROM memories WHERE session_id = 'sess1'"
+            ).fetchone()[0]
+            == 1
+        )
+
+    def test_cwd_change_to_excluded_midsession(
+        self, db_conn, tmp_path, tmp_config, mock_embed
+    ):
+        """セッション途中で除外プロジェクトへcdした場合、以降のレコードは除外される。"""
+        from kakolog.config import add_exclude_path
+        from kakolog.ingest.service import ingest_transcript
+
+        add_exclude_path("/secret")
+        path = tmp_path / "sess1.jsonl"
+        records = [
+            user_rec("u1", "通常プロジェクトでの質問です。取り込まれるはず"),
+            assistant_rec("a1", [text_block("こちらは取り込まれる回答です。")], "u1"),
+            user_rec(
+                "u2",
+                "秘密プロジェクトでの質問。除外されるはず",
+                parent="a1",
+                cwd="/secret",
+            ),
+            assistant_rec(
+                "a2", [text_block("除外される回答です。")], "u2", cwd="/secret"
+            ),
+        ]
+        write_jsonl(path, records)
+        ingest_transcript(str(path))
+
+        uuids = {
+            r[0] for r in db_conn.execute("SELECT source_uuid FROM events").fetchall()
+        }
+        assert uuids == {"u1", "a1"}
+        # 除外中もcursorは追従する
+        from kakolog import events_repository as ev_repo
+
+        assert ev_repo.get_cursor("sess1").last_message_uuid == "a2"
+
+    def test_ai_title_not_persisted_for_sdk_cli(
+        self, db_conn, tmp_path, tmp_config, mock_embed
+    ):
+        """ai-titleが先行してもsdk-cli判明後にsession_metaが残らない。"""
+        from kakolog.ingest.service import ingest_transcript
+
+        path = tmp_path / "sess1.jsonl"
+        records = [
+            {"type": "ai-title", "aiTitle": "自動実行セッション"},
+            user_rec("u1", "自動実行の質問", entrypoint="sdk-cli"),
+            assistant_rec(
+                "a1", [text_block("自動実行の回答です")], "u1", entrypoint="sdk-cli"
+            ),
+        ]
+        write_jsonl(path, records)
+        ingest_transcript(str(path))
+        assert db_conn.execute("SELECT COUNT(*) FROM session_meta").fetchone()[0] == 0
+        assert db_conn.execute("SELECT COUNT(*) FROM events").fetchone()[0] == 0
+
+    def test_mokuroku_boundary_stops_before_unpaired_user(
+        self, db_conn, tmp_path, tmp_config, mock_embed
+    ):
+        """境界は「レンダリングに含めた最後のid」まで。末尾の未完結userは通過しない。
+        成功時はattemptを記録しない (バックオフは失敗時限定)。"""
+        from unittest.mock import MagicMock
+
+        from kakolog import events_repository as ev_repo
+        from kakolog.ingest import mokuroku_bridge
+        from kakolog.ingest.service import ingest_transcript
+
+        path = tmp_path / "sess1.jsonl"
+        records = [
+            user_rec("u1", "mokuroku境界テストのための質問です"),
+            assistant_rec("a1", [text_block("境界に含まれる回答です。")], "u1"),
+            user_rec("u2", "まだassistantが応答していない質問", parent="a1"),
+        ]
+        write_jsonl(path, records)
+        ingest_transcript(str(path))
+
+        a1_id = db_conn.execute(
+            "SELECT id FROM events WHERE source_uuid = 'a1'"
+        ).fetchone()[0]
+        u2_id = db_conn.execute(
+            "SELECT id FROM events WHERE source_uuid = 'u2'"
+        ).fetchone()[0]
+
+        report = MagicMock(error=None, saved=1)
+        with (
+            patch.object(mokuroku_bridge, "is_extraction_due", return_value=True),
+            patch(
+                "kakolog.mokuroku.service.extract.extract_and_save_from_text",
+                return_value=report,
+            ) as m,
+        ):
+            assert mokuroku_bridge.run_extraction("sess1")
+            assert "USER:" in m.call_args[0][1]
+
+            cursor = ev_repo.get_cursor("sess1")
+            assert cursor.mokuroku_extracted_event_id == a1_id
+            assert cursor.mokuroku_extracted_event_id < u2_id
+            assert cursor.mokuroku_last_attempt_at is None  # 成功時は記録しない
+
+            # 2回目: 境界以降はu2のみ → 空レンダリング → attemptだけ記録
+            assert not mokuroku_bridge.run_extraction("sess1")
+            cursor = ev_repo.get_cursor("sess1")
+            assert cursor.mokuroku_extracted_event_id == a1_id
+            assert cursor.mokuroku_last_attempt_at is not None
+
+    def test_has_complete_pair_requires_user_after_boundary(
+        self, db_conn, tmp_path, tmp_config, mock_embed
+    ):
+        """境界前のuserへのassistant続き発話だけでは発火しない。"""
+        from kakolog import events_repository as ev_repo
+        from kakolog.ingest.service import ingest_transcript
+
+        path = tmp_path / "sess1.jsonl"
+        write_jsonl(
+            path,
+            [
+                user_rec("u1", "完結ペア判定のテスト質問です"),
+                assistant_rec("a1", [text_block("最初の回答です。")], "u1"),
+            ],
+        )
+        ingest_transcript(str(path))
+        u1_id = db_conn.execute(
+            "SELECT id FROM events WHERE source_uuid = 'u1'"
+        ).fetchone()[0]
+
+        assert ev_repo.has_complete_pair_after("sess1", None)
+        # 境界がu1の後 → assistantはあるがuserが境界前 → False
+        assert not ev_repo.has_complete_pair_after("sess1", u1_id)
+
+    def test_retry_failures_reprocesses_quarantined_line(
+        self, db_conn, tmp_path, tmp_config, mock_embed
+    ):
+        """隔離済みレコードをparser修正後に再処理できる。"""
+        from kakolog import events_repository as ev_repo
+        from kakolog.db import transaction
+        from kakolog.ingest.service import retry_failures
+
+        path = tmp_path / "sess1.jsonl"
+        # 「当時はparse不能だったが現行parserでは処理できる」行を模す
+        valid_line = json.dumps(user_rec("u9", "隔離から復帰するレコードです"))
+        with transaction():
+            ev_repo.quarantine_line(str(path), 0, valid_line, "old parser error")
+        result = retry_failures()
+        assert result == {"processed": 1, "succeeded": 1}
+        assert (
+            db_conn.execute(
+                "SELECT COUNT(*) FROM events WHERE source_uuid = 'u9'"
+            ).fetchone()[0]
+            == 1
+        )
+        assert (
+            db_conn.execute("SELECT COUNT(*) FROM ingest_failures").fetchone()[0] == 0
+        )

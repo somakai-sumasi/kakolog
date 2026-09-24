@@ -88,11 +88,14 @@ class transaction:
         self._is_outermost = False
 
     def __enter__(self) -> None:
+        # depth の加算は失敗し得る処理 (接続取得・BEGIN) の後に行う。
+        # __enter__ 内の例外では __exit__ が呼ばれないため、先に加算すると
+        # depth がリークして以後の transaction が BEGIN/commit されなくなる
         self._is_outermost = _local.tx_depth == 0
-        _local.tx_depth += 1
         self.conn = get_conn()
         if self._is_outermost:
             self.conn.execute("BEGIN IMMEDIATE")
+        _local.tx_depth += 1
 
     def __exit__(self, exc_type, exc_val, exc_tb):
         _local.tx_depth -= 1

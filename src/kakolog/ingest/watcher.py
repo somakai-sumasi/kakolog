@@ -12,7 +12,9 @@
 import logging
 import os
 import queue
+import sqlite3
 import threading
+import time
 from pathlib import Path
 
 from watchdog.events import FileSystemEventHandler
@@ -146,6 +148,16 @@ class IngestManager:
                 self._dirty.discard(path)
             try:
                 ingest_transcript(path)
+            except sqlite3.OperationalError:
+                # writer lock 競合 (busy_timeout 超過)。取込は冪等なので
+                # 短時間の再試行を1回だけ入れる。それでも失敗したら
+                # 次の modify イベントか1時間ごとの再走査に任せる
+                logger.warning("ingest busy, retrying once: %s", path)
+                time.sleep(1.0)
+                try:
+                    ingest_transcript(path)
+                except Exception:
+                    logger.exception("ingest retry failed: %s", path)
             except Exception:
                 logger.exception("ingest failed: %s", path)
             with self._lock:
