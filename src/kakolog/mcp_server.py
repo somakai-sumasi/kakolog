@@ -5,8 +5,6 @@ import logging
 import sys
 
 from mcp.server.fastmcp import FastMCP
-from starlette.requests import Request
-from starlette.responses import JSONResponse
 
 from .config import add_exclude_path, get_exclude_paths, remove_exclude_path
 from .models import SearchScope
@@ -14,7 +12,6 @@ from .repository import get_stats
 from .service import search_events as _search_events
 from .service.delete import delete_session as _delete_session
 from .service.delete import restore_session as _restore_session
-from .service.save import save_session
 from .service.search import search as _search
 
 logger = logging.getLogger(__name__)
@@ -45,15 +42,6 @@ def search(
         use_mmr=use_mmr,
     )
     return [r.to_dict() for r in results]
-
-
-@mcp.tool()
-def save(
-    session_id: str, transcript_path: str, project_path: str | None = None
-) -> dict:
-    """セッション会話をメモリに保存する。通常はSessionEndフックから呼ばれる。"""
-    count = save_session(session_id, transcript_path, project_path)
-    return {"saved": count, "session_id": session_id}
 
 
 @mcp.tool()
@@ -148,21 +136,6 @@ async def restore_session(session_id: str) -> dict:
     return await asyncio.to_thread(_restore_session, session_id)
 
 
-@mcp.custom_route("/hook/save", methods=["POST"])
-async def hook_save(request: Request) -> JSONResponse:
-    """SessionEndフック専用エンドポイント。curl一発で呼べる軽量HTTP API。"""
-    data = await request.json()
-    if not data.get("session_id") or not data.get("transcript_path"):
-        return JSONResponse(
-            {"error": "session_id and transcript_path are required"},
-            status_code=400,
-        )
-    session_id = data["session_id"]
-    transcript_path = data["transcript_path"]
-    count = save_session(session_id, transcript_path, data.get("cwd"))
-    return JSONResponse({"saved": count, "session_id": session_id})
-
-
 @mcp.tool()
 def exclude_list() -> list[str]:
     """保存除外パスの一覧を返す。"""
@@ -194,30 +167,19 @@ def _warmup():
 
 
 def main():
-    from .config import is_pull_ingest_enabled
     from .ingest.watcher import IngestManager
 
     print("[kakolog] Warming up...", file=sys.stderr)
     _warmup()
-    manager = None
-    if is_pull_ingest_enabled():
-        # fs watch は mcp.run() の前に起動する (watcher-first。初回キャッチアップは
-        # rescan スレッドが watcher 起動後に実行する)
-        manager = IngestManager()
-        manager.start()
-        print("[kakolog] pull ingest watcher started", file=sys.stderr)
-    else:
-        print(
-            "[kakolog] pull ingest disabled"
-            ' (enable with "pull_ingest": true in ~/.kakolog/config.json)',
-            file=sys.stderr,
-        )
+    # fs watch は mcp.run() の前に起動する (watcher-first。初回キャッチアップは
+    # rescan スレッドが watcher 起動後に実行する)
+    manager = IngestManager()
+    manager.start()
     print(f"[kakolog] MCP server on {HOST}:{PORT}", file=sys.stderr)
     try:
         mcp.run(transport="streamable-http")
     finally:
-        if manager is not None:
-            manager.stop()
+        manager.stop()
 
 
 if __name__ == "__main__":

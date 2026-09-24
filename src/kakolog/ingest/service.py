@@ -33,7 +33,7 @@ from ..repository import (
     update_memory_pair,
 )
 from ..service import touch_memories
-from ..service.save import _find_similar
+from ..service.similarity import _find_similar
 from .parser import ParsedRecord, parse_record
 
 logger = logging.getLogger(__name__)

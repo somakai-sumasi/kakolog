@@ -17,7 +17,6 @@ dependencies = [
 [project.scripts]
 kakolog = "kakolog.cli:main"
 kakolog-mcp = "kakolog.mcp_server:main"
-kakolog-import = "kakolog.bulk_import:main"
 
 [dependency-groups]
 dev = [

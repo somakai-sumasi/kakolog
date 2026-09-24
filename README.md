@@ -1,6 +1,6 @@
 # kakolog
 
-Claude Codeに長期記憶を持たせるエンジン。セッション終了時に会話を自動保存し、ハイブリッド検索で過去の記憶を呼び出す。
+Claude Codeに長期記憶を持たせるエンジン。`~/.claude/projects/**/*.jsonl` をfs watchで常時追従して会話を自動取込し、ハイブリッド検索で過去の記憶を呼び出す。tool_result含む全イベントをraw層 (events) に残し、grep用途にも応える。
 
 参考: [Claude Codeに長期記憶を持たせたら壁打ちの質が変わった](https://zenn.dev/noprogllama/articles/7c24b2c2410213)
 
@@ -9,22 +9,30 @@ Claude Codeに長期記憶を持たせるエンジン。セッション終了時
 ### 全体構成
 
 ```
-[Claude Code] ──MCP (streamable-http)──> [kakolog-mcp :7377]
-                                            ├── search       (検索)
-                                            ├── save         (保存)
-                                            ├── stats        (統計)
-                                            ├── exclude_list/add/remove  (保存除外パス管理)
-                                            └── POST /hook/save  (SessionEndフック専用)
-
-[SessionEnd hook] ──curl──> [kakolog-mcp :7377/hook/save]
+[Claude Code] ──随時追記──> ~/.claude/projects/**/*.jsonl
+                                  │ FSEvents (watchdog)
+                                  v
+[kakolog-mcp :7377 (launchd常駐)]
+  ├── watcherスレッド ── 変更検知 → Queue
+  ├── ingestスレッド ── uuidカーソル増分取込 → events (raw層) + memories (意味検索層)
+  ├── 定期再走査 (毎時) ── 起動時キャッチアップ兼用・通知欠落の保険
+  │
+  ├── search                (memories 意味検索)
+  ├── search_conversations  (events: 発話の全文grep)
+  ├── search_tools          (events: tool_use/tool_result検索)
+  ├── search_files          (events: ファイル編集履歴)
+  ├── list_session_timeline (events: セッション時系列)
+  ├── delete_session/restore_session (削除・復元)
+  ├── stats
+  └── exclude_list/add/remove  (取込除外パス管理)
 ```
 
-MCPサーバー（streamable-http）方式を採用。launchdで常駐起動し、モデルをメモリに保持。Claude Codeからはネイティブツールとして直接呼び出せる。
+MCPサーバー（streamable-http）方式を採用。launchdで常駐起動し、モデルをメモリに保持。保存はhook不要のpull型で、transcriptに追記されるたびに増分取込する。
 
-- **検索 (`search`)**: FTS5 + ベクトル検索 → RRF統合 → スコープフィルタ → MMR多様性選択 → 結果を返す（`project_path`/`session_id`で絞り込み可能、`use_rerank=True`でcross-encoderリランキングも可能）
-- **保存 (`save`)**: チャンク分割→ベクトル化→完全一致/類似度重複チェック→DB保存（類似度≥0.96の既存データはスキップしアクセス追跡を更新）
-- **除外パス管理 (`exclude_list/add/remove`)**: `~/.kakolog/config.json` で保存しないプロジェクトパスを管理
-- **SessionEndフック**: バックグラウンドcurlで `/hook/save` に転送。`/new`（`reason:clear`）・通常終了・exit時に発火し会話を保存
+- **raw層 (`events`)**: 発話・tool_use・tool_result・ファイル編集履歴を全部残す (embedding無し、FTS5 trigramのみ)。エラーメッセージやBash出力の完全一致grepに使う
+- **意味検索層 (`memories`)**: 会話ペアをチャンク化+embedding。FTS5 + ベクトル検索 → RRF統合 → スコープフィルタ → MMR多様性選択（`use_rerank=True`でcross-encoderリランキングも可能）
+- **取込**: message uuidベースのカーソルで増分検知。AI応答は伸びるたびに同一ペアをupsert (起点user発言のuuidがキー)。冪等性キーで再読込しても二重登録しない
+- **除外パス管理 (`exclude_list/add/remove`)**: `~/.kakolog/config.json` で取込しないプロジェクトパスを管理 (非遡及)。削除は `delete_session` (tombstoneで再取込も防ぐ)
 
 ## 検索パイプライン
 
@@ -123,23 +131,9 @@ wcost ~13,000 : プロジェクト固有名詞       → 未知語/固有名詞�
 - トリビアル入力 (`y`, `ok`, `続けて` 等)
 - 重複チャンクの排除 (完全一致: 同一content+project_pathは1件のみ保存、類似度: 同一project_path内でコサイン類似度≥0.96の既存データはスキップしaccess_count/last_accessed_atを更新)
 
-### 4. 短ターン統合
+### 4. 1ペア=1チャンク
 
-user_turnが30文字以下のターンが連続する場合、最大3ターンをU+A交互のまま1チャンクに統合する。
-
-```
-統合前:
-  チャンク1: U:「修正して」       A:「IN句を分割バッチ処理に修正しました」
-  チャンク2: U:「テスト」         A:「全テストパスしました」
-  チャンク3: U:「コミットして」   A:「コミットしました」
-
-統合後（1チャンク）:
-  user_turn: 「修正して」（表示用: 最初のuser）
-  agent_turn: 「コミットしました」（表示用: 最後のagent）
-  content: 「U: 修正して\nA: IN句を分割バッチ処理に...\n\nU: テスト\nA: 全テストパス...\n\nU: コミットして\nA: コミットしました」
-```
-
-会話の因果関係がembeddingに反映され、「修正して」単体では検索できなかった文脈が検索可能になる。
+チャンクは常に「user発言1つ + それに続くassistant応答の全結合」。pull型ではAI応答が伸びるたびに同一チャンクをupsertするため、境界が明確な1ペア=1チャンクとした (旧方式の短ターン統合mergeは廃止)。ピンポイントなやりとりの検索に強い。
 
 ## 技術スタック
 
@@ -182,27 +176,6 @@ pyenv local 3.11.11
 uv sync
 ```
 
-### Claude Code Hooks設定
-
-`~/.claude/settings.json`:
-
-```json
-{
-  "hooks": {
-    "SessionEnd": [
-      {
-        "hooks": [
-          {
-            "type": "command",
-            "command": "/path/to/kakolog/hooks/save-on-session-end.sh"
-          }
-        ]
-      }
-    ]
-  }
-}
-```
-
 ## 使い方
 
 ### MCP登録
@@ -217,15 +190,16 @@ claude mcp add -s user --transport http kakolog http://localhost:7377/mcp
 ```bash
 uv run kakolog search "認証エラーの対応方法"   # 手動検索
 uv run kakolog stats                          # 統計
-uv run kakolog-import                         # 過去セッション一括インポート
 ```
+
+過去セッションの取り込みは不要 (サーバー起動時のキャッチアップが全transcriptを自動取込する)。
 
 ### 開発
 
 ```bash
 uv run ruff check src/ tests/      # lint
 uv run ruff format src/ tests/     # フォーマット
-uv run pytest -v                   # テスト実行 (69件)
+uv run pytest -v                   # テスト実行
 ```
 
 GitHub ActionsのCIでPR・push時にlint + testが自動実行される。
@@ -236,51 +210,55 @@ GitHub ActionsのCIでPR・push時にlint + testが自動実行される。
 
 ## パフォーマンス
 
-1,586 memories / 323 sessions での実測値:
+実測値 (2026-09-24 カットオーバー時):
 
 | 観点 | 結果 |
 |------|------|
 | 検索レスポンス | ~15ms (リランキング有効時: ~400ms) |
-| 保存 (25チャンク) | ~30秒 |
-| 全インポート (479セッション) | ~10分 |
+| 初回キャッチアップ (245 transcript) | ~2.5分 |
+| 増分取込 | 追記のたびに数十ms〜 (embedding含む) |
 | 常駐メモリ | ~627MB |
-| DBサイズ | ~10MB |
+| DBサイズ | ~150MB (events 25k件 + memories 5.4k件) |
 
 ## ファイル構成
 
 ```
 src/kakolog/
-├── mcp_server.py   # MCPサーバー (FastMCP, streamable-http, port 7377)
+├── mcp_server.py         # MCPサーバー (FastMCP, streamable-http, port 7377) + watcher起動
+├── ingest/
+│   ├── parser.py         # JSONLレコード → events行への分解 (純粋関数)
+│   ├── service.py        # 増分取込 (uuidカーソル・除外判定・memories upsert・poison隔離)
+│   └── watcher.py        # fs watch (watchdog) + ingestスレッド + 定期再走査
 ├── service/
-│   ├── __init__.py # サービス層共通処理 (touch_memories)
-│   ├── save.py     # 保存サービス (重複スキップ+類似度チェック+保存)
-│   └── search.py   # 検索サービス (FTS5+vec → RRF → 時間減衰 → MMR → Reranking)
-├── models.py       # ドメインモデル (Memory, SearchResult, SearchScope, ConversationPair, Stats)
-├── reranker.py     # japanese-reranker-tiny-v2 (ONNX int8, Cross-Encoder)
-├── repository.py   # メモリのデータ操作 (挿入・検索・統計)
-├── db.py           # SQLite接続 (Context Manager) ・スキーマ管理
-├── chunker.py      # JSONL→TurnChunk分割 (ノイズフィルタ+MeCab重要語判定+短ターン統合)
-├── extractor.py    # Claude会話フォーマットからQ&Aペア抽出 + セッションメタ解析
-├── embedder.py     # Ruri v3-30m (CPU, 256次元) + cosine_similarity
-├── cli.py          # 手動検索・stats用CLI
-├── bulk_import.py  # 過去セッション一括インポート
-├── config.py       # ユーザー設定 (~/.kakolog/config.json, 除外パス管理, 類似度閾値)
-└── migrations/
-    └── 0001_add_access_count.sql  # access_countカラム追加
+│   ├── __init__.py       # サービス層共通処理 (touch_memories)
+│   ├── search.py         # memories検索 (FTS5+vec → RRF → 時間減衰 → MMR → Reranking)
+│   ├── search_events.py  # events検索 (grep系4種)
+│   ├── similarity.py     # ベクトル類似度による重複チェック
+│   └── delete.py         # セッション削除・復元 (tombstone)
+├── models.py             # ドメインモデル (Memory, SearchResult, SearchScope, ConversationPair, Stats)
+├── reranker.py           # japanese-reranker-tiny-v2 (ONNX int8, Cross-Encoder)
+├── repository.py         # memoriesのデータ操作 (挿入・検索・統計・upsert)
+├── events_repository.py  # events / session_meta / ingest_cursor / ingest_failures のデータ操作
+├── db.py                 # SQLite接続 (thread-local, WAL) ・スキーマ管理
+├── chunker.py            # 会話ペア→TurnChunk変換 (ノイズフィルタ+MeCab重要語判定)
+├── embedder.py           # Ruri v3-30m (CPU, 256次元) + cosine_similarity
+├── cli.py                # 手動検索・stats用CLI
+├── config.py             # ユーザー設定 (~/.kakolog/config.json, 除外パス管理, 類似度閾値)
+└── migrations/           # スキーマ変更の記録 (起動時に自動適用)
 tests/
-├── conftest.py         # 共通フィクスチャ (in-memory DB, embedderモック等)
-├── test_chunker.py     # チャンク分割テスト
-├── test_config.py      # 設定I/O、パス除外判定テスト
-├── test_db.py          # スキーマ作成、冪等性テスト
-├── test_embedder.py    # 埋め込みモデルモックテスト
-├── test_repository.py  # CRUD操作、統計テスト
-├── test_search.py      # RRF、MMR、時間減衰テスト
-└── test_service.py     # 保存・検索サービステスト (touch_memories, _find_similar含む)
+├── conftest.py           # 共通フィクスチャ (in-memory DB, embedderモック等)
+├── test_ingest.py        # pull型取込テスト (parser / service / watcher)
+├── test_chunker.py       # チャンク分割テスト
+├── test_config.py        # 設定I/O、パス除外判定テスト
+├── test_db.py            # スキーマ作成、冪等性テスト
+├── test_embedder.py      # 埋め込みモデルモックテスト
+├── test_repository.py    # CRUD操作、統計テスト
+├── test_search.py        # RRF、MMR、時間減衰テスト
+└── test_service.py       # touch_memories・類似度チェックテスト
 .github/workflows/
-└── ci.yml              # GitHub Actions (lint + test)
+└── ci.yml                # GitHub Actions (lint + test)
 hooks/
-├── save-on-session-end.sh  # SessionEndフック (バックグラウンドcurlでMCPサーバーに転送)
-└── start-server.sh         # launchd用サーバー起動スクリプト
+└── start-server.sh       # launchd用サーバー起動スクリプト
 ```
 
 ## 設計判断
