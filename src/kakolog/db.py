@@ -226,9 +226,7 @@ def _init_db(conn: sqlite3.Connection) -> None:
             file_mtime REAL NOT NULL,
             file_size INTEGER NOT NULL,
             memories_boundary_uuid TEXT,
-            skip_ingest INTEGER NOT NULL DEFAULT 0,
-            mokuroku_extracted_event_id INTEGER,
-            mokuroku_last_attempt_at TIMESTAMP
+            skip_ingest INTEGER NOT NULL DEFAULT 0
         );
 
         CREATE TABLE IF NOT EXISTS ingest_failures(

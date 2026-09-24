@@ -10,15 +10,6 @@ from starlette.responses import JSONResponse
 
 from .config import add_exclude_path, get_exclude_paths, remove_exclude_path
 from .models import SearchScope
-from .mokuroku.models import ExtractedNote
-from .mokuroku.serializers import search_result_to_dict
-from .mokuroku.service.add import add_note as _mokuroku_add
-from .mokuroku.service.extract import extract_and_save as _mokuroku_extract
-from .mokuroku.service.remove import remove as _mokuroku_remove
-from .mokuroku.service.search import search as _mokuroku_search
-from .mokuroku.service.topics import list_tags as _mokuroku_list_tags
-from .mokuroku.service.topics import list_topics as _mokuroku_list_topics
-from .mokuroku.sync import lazy_sync as _mokuroku_lazy_sync
 from .repository import get_stats
 from .service import search_events as _search_events
 from .service.delete import delete_session as _delete_session
@@ -32,10 +23,6 @@ HOST = "127.0.0.1"
 PORT = 7377
 
 mcp = FastMCP("kakolog", host=HOST, port=PORT)
-
-# `asyncio.create_task` の戻り値を GC から守るための強参照置き場。
-# 完了したタスクは done コールバックで自動的に discard する。
-_BACKGROUND_TASKS: set[asyncio.Task] = set()
 
 
 @mcp.tool()
@@ -151,8 +138,7 @@ async def list_session_timeline(
 
 @mcp.tool()
 async def delete_session(session_id: str) -> dict:
-    """セッションの記録 (events/memories/session_meta) を削除し、再取込を止める。
-    mokurokuノートは残る (必要ならmokuroku_removeで個別削除)。"""
+    """セッションの記録 (events/memories/session_meta) を削除し、再取込を止める。"""
     return await asyncio.to_thread(_delete_session, session_id)
 
 
@@ -174,126 +160,7 @@ async def hook_save(request: Request) -> JSONResponse:
     session_id = data["session_id"]
     transcript_path = data["transcript_path"]
     count = save_session(session_id, transcript_path, data.get("cwd"))
-    # mokuroku 抽出は重いのでバックグラウンドで起動。save 完了は待たずに即返す。
-    # 戻り値を強参照で保持しないと GC でタスクが完走前に破棄されうる。
-    task = asyncio.create_task(
-        _background_extract(session_id, transcript_path, data.get("cwd"))
-    )
-    _BACKGROUND_TASKS.add(task)
-    task.add_done_callback(_BACKGROUND_TASKS.discard)
     return JSONResponse({"saved": count, "session_id": session_id})
-
-
-async def _background_extract(
-    session_id: str, transcript_path: str, cwd: str | None = None
-) -> None:
-    try:
-        await asyncio.to_thread(_mokuroku_extract, session_id, transcript_path, cwd=cwd)
-    except Exception as e:
-        logger.warning("mokuroku background extract failed: %s", e)
-
-
-def _mokuroku_search_sync(
-    query: str | None,
-    type_: str | None,
-    topic_prefix: str | None,
-    tags: list[str] | None,
-    limit: int,
-) -> list[dict]:
-    _mokuroku_lazy_sync()
-    results = _mokuroku_search(
-        query=query,
-        type_=type_,
-        topic_prefix=topic_prefix,
-        tags=tags,
-        limit=limit,
-    )
-    return [search_result_to_dict(r) for r in results]
-
-
-@mcp.tool()
-async def mokuroku_search(
-    query: str | None = None,
-    type: str | None = None,
-    topic_prefix: str | None = None,
-    tags: list[str] | None = None,
-    limit: int = 10,
-) -> list[dict]:
-    """mokuroku から事実ノートを検索する。
-    query が無い場合は構造化フィルタのみで一覧を返す。"""
-    return await asyncio.to_thread(
-        _mokuroku_search_sync, query, type, topic_prefix, tags, limit
-    )
-
-
-def _mokuroku_add_sync(
-    type_: str,
-    topic: str,
-    content: str,
-    source_excerpt: str,
-    tags: list[str] | None,
-    source_session_id: str | None,
-) -> dict:
-    note = ExtractedNote(
-        type=type_,
-        topic=topic,
-        tags=tags or [],
-        content=content,
-        source_excerpt=source_excerpt,
-    )
-    saved = _mokuroku_add(note, source_session_id=source_session_id)
-    return {"id": saved.id, "topic": saved.topic, "type": saved.type}
-
-
-@mcp.tool()
-async def mokuroku_add(
-    type: str,
-    topic: str,
-    content: str,
-    source_excerpt: str,
-    tags: list[str] | None = None,
-    source_session_id: str | None = None,
-) -> dict:
-    """事実ノートを1件追記する。Claude Code が「覚えて」と言われた時に呼ぶ。
-    source_excerpt は元発話の直接引用 (推測補完禁止)。"""
-    return await asyncio.to_thread(
-        _mokuroku_add_sync,
-        type,
-        topic,
-        content,
-        source_excerpt,
-        tags,
-        source_session_id,
-    )
-
-
-@mcp.tool()
-async def mokuroku_remove(id: str) -> dict:
-    """指定 id のノートをファイルと DB から削除する。"""
-    ok = await asyncio.to_thread(_mokuroku_remove, id)
-    return {"removed": ok, "id": id}
-
-
-def _mokuroku_list_topics_sync(prefix: str | None) -> list[dict]:
-    _mokuroku_lazy_sync()
-    return _mokuroku_list_topics(prefix=prefix)
-
-
-@mcp.tool()
-async def mokuroku_list_topics(prefix: str | None = None) -> list[dict]:
-    """記録されている topic と件数を返す。"""
-    return await asyncio.to_thread(_mokuroku_list_topics_sync, prefix)
-
-
-def _mokuroku_list_tags_sync() -> list[dict]:
-    _mokuroku_lazy_sync()
-    return _mokuroku_list_tags()
-
-
-@mcp.tool()
-async def mokuroku_list_tags() -> list[dict]:
-    """記録されている tag と使用回数を返す。"""
-    return await asyncio.to_thread(_mokuroku_list_tags_sync)
 
 
 @mcp.tool()
@@ -320,11 +187,9 @@ def _warmup():
     from .chunker import _get_tagger
     from .db import get_conn
     from .embedder import get_model
-    from .mokuroku.db import get_conn as get_mokuroku_conn
 
     get_model()
     get_conn()
-    get_mokuroku_conn()
     _get_tagger()
 
 

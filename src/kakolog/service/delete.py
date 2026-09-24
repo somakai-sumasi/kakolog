@@ -2,7 +2,6 @@
 
 pull 型では transcript が残っている限り catch-up が再取込するため、
 削除には tombstone (ingest_cursor.skip_ingest) が必須。
-mokuroku は連動削除しない (確定した事実ノートは mokuroku_remove で個別判断)。
 """
 
 import logging

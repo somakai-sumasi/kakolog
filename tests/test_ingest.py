@@ -1,7 +1,6 @@
-"""pull型インジェスト (parser / service / mokuroku_bridge) のテスト。"""
+"""pull型インジェスト (parser / service / watcher) のテスト。"""
 
 import json
-from datetime import datetime, timedelta, timezone
 from unittest.mock import patch
 
 import numpy as np
@@ -387,62 +386,6 @@ class TestIngestTranscript:
         assert result.events_inserted == 2
 
 
-class TestMokurokuBridge:
-    def _cursor(self, **kw):
-        from kakolog.events_repository import IngestCursor
-
-        base = dict(
-            session_id="sess1",
-            transcript_path="/tmp/sess1.jsonl",
-            last_message_uuid="a1",
-            last_indexed_at=datetime.now(timezone.utc),
-            file_mtime=(datetime.now(timezone.utc) - timedelta(hours=2)).timestamp(),
-            file_size=100,
-            memories_boundary_uuid=None,
-            skip_ingest=0,
-            mokuroku_extracted_event_id=None,
-            mokuroku_last_attempt_at=None,
-        )
-        base.update(kw)
-        return IngestCursor(**base)
-
-    def test_due_when_idle_with_pair(self, db_conn, tmp_path, tmp_config, mock_embed):
-        from kakolog.ingest.mokuroku_bridge import is_extraction_due
-        from kakolog.ingest.service import ingest_transcript
-
-        path = tmp_path / "sess1.jsonl"
-        write_jsonl(
-            path,
-            [
-                user_rec("u1", "アイドル検知の条件を教えて"),
-                assistant_rec(
-                    "a1", [text_block("最終追記から60分経過が条件です。")], "u1"
-                ),
-            ],
-        )
-        ingest_transcript(str(path))
-        assert is_extraction_due(self._cursor())
-
-    def test_not_due_when_recent(self, db_conn):
-        from kakolog.ingest.mokuroku_bridge import is_extraction_due
-
-        cursor = self._cursor(file_mtime=datetime.now(timezone.utc).timestamp())
-        assert not is_extraction_due(cursor)
-
-    def test_not_due_when_tombstoned(self, db_conn):
-        from kakolog.ingest.mokuroku_bridge import is_extraction_due
-
-        assert not is_extraction_due(self._cursor(skip_ingest=1))
-
-    def test_not_due_within_retry_backoff(self, db_conn):
-        from kakolog.ingest.mokuroku_bridge import is_extraction_due
-
-        cursor = self._cursor(
-            mokuroku_last_attempt_at=datetime.now(timezone.utc) - timedelta(hours=1)
-        )
-        assert not is_extraction_due(cursor)
-
-
 class TestRootUserFallback:
     def test_chain_broken_by_thinking_only_assistant(
         self, db_conn, tmp_path, tmp_config, mock_embed
@@ -686,79 +629,6 @@ class TestReviewFixes:
         ingest_transcript(str(path))
         assert db_conn.execute("SELECT COUNT(*) FROM session_meta").fetchone()[0] == 0
         assert db_conn.execute("SELECT COUNT(*) FROM events").fetchone()[0] == 0
-
-    def test_mokuroku_boundary_stops_before_unpaired_user(
-        self, db_conn, tmp_path, tmp_config, mock_embed
-    ):
-        """境界は「レンダリングに含めた最後のid」まで。末尾の未完結userは通過しない。
-        成功時はattemptを記録しない (バックオフは失敗時限定)。"""
-        from unittest.mock import MagicMock
-
-        from kakolog import events_repository as ev_repo
-        from kakolog.ingest import mokuroku_bridge
-        from kakolog.ingest.service import ingest_transcript
-
-        path = tmp_path / "sess1.jsonl"
-        records = [
-            user_rec("u1", "mokuroku境界テストのための質問です"),
-            assistant_rec("a1", [text_block("境界に含まれる回答です。")], "u1"),
-            user_rec("u2", "まだassistantが応答していない質問", parent="a1"),
-        ]
-        write_jsonl(path, records)
-        ingest_transcript(str(path))
-
-        a1_id = db_conn.execute(
-            "SELECT id FROM events WHERE source_uuid = 'a1'"
-        ).fetchone()[0]
-        u2_id = db_conn.execute(
-            "SELECT id FROM events WHERE source_uuid = 'u2'"
-        ).fetchone()[0]
-
-        report = MagicMock(error=None, saved=1)
-        with (
-            patch.object(mokuroku_bridge, "is_extraction_due", return_value=True),
-            patch(
-                "kakolog.mokuroku.service.extract.extract_and_save_from_text",
-                return_value=report,
-            ) as m,
-        ):
-            assert mokuroku_bridge.run_extraction("sess1")
-            assert "USER:" in m.call_args[0][1]
-
-            cursor = ev_repo.get_cursor("sess1")
-            assert cursor.mokuroku_extracted_event_id == a1_id
-            assert cursor.mokuroku_extracted_event_id < u2_id
-            assert cursor.mokuroku_last_attempt_at is None  # 成功時は記録しない
-
-            # 2回目: 境界以降はu2のみ → 空レンダリング → attemptだけ記録
-            assert not mokuroku_bridge.run_extraction("sess1")
-            cursor = ev_repo.get_cursor("sess1")
-            assert cursor.mokuroku_extracted_event_id == a1_id
-            assert cursor.mokuroku_last_attempt_at is not None
-
-    def test_has_complete_pair_requires_user_after_boundary(
-        self, db_conn, tmp_path, tmp_config, mock_embed
-    ):
-        """境界前のuserへのassistant続き発話だけでは発火しない。"""
-        from kakolog import events_repository as ev_repo
-        from kakolog.ingest.service import ingest_transcript
-
-        path = tmp_path / "sess1.jsonl"
-        write_jsonl(
-            path,
-            [
-                user_rec("u1", "完結ペア判定のテスト質問です"),
-                assistant_rec("a1", [text_block("最初の回答です。")], "u1"),
-            ],
-        )
-        ingest_transcript(str(path))
-        u1_id = db_conn.execute(
-            "SELECT id FROM events WHERE source_uuid = 'u1'"
-        ).fetchone()[0]
-
-        assert ev_repo.has_complete_pair_after("sess1", None)
-        # 境界がu1の後 → assistantはあるがuserが境界前 → False
-        assert not ev_repo.has_complete_pair_after("sess1", u1_id)
 
     def test_retry_failures_reprocesses_quarantined_line(
         self, db_conn, tmp_path, tmp_config, mock_embed

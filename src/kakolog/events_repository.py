@@ -19,8 +19,6 @@ class IngestCursor:
     file_size: int
     memories_boundary_uuid: str | None
     skip_ingest: int
-    mokuroku_extracted_event_id: int | None
-    mokuroku_last_attempt_at: datetime | None
 
 
 def _now() -> str:
@@ -133,8 +131,7 @@ def upsert_session_meta(
 
 _CURSOR_COLS = (
     "session_id, transcript_path, last_message_uuid, last_indexed_at,"
-    " file_mtime, file_size, memories_boundary_uuid, skip_ingest,"
-    " mokuroku_extracted_event_id, mokuroku_last_attempt_at"
+    " file_mtime, file_size, memories_boundary_uuid, skip_ingest"
 )
 
 
@@ -223,20 +220,6 @@ def list_cursors() -> list[IngestCursor]:
 
 def delete_cursor(session_id: str) -> None:
     get_conn().execute("DELETE FROM ingest_cursor WHERE session_id = ?", [session_id])
-
-
-def set_mokuroku_boundary(session_id: str, event_id: int) -> None:
-    get_conn().execute(
-        "UPDATE ingest_cursor SET mokuroku_extracted_event_id = ? WHERE session_id = ?",
-        [event_id, session_id],
-    )
-
-
-def set_mokuroku_attempt(session_id: str, at: datetime | None = None) -> None:
-    get_conn().execute(
-        "UPDATE ingest_cursor SET mokuroku_last_attempt_at = ? WHERE session_id = ?",
-        [(at or datetime.now(timezone.utc)).isoformat(), session_id],
-    )
 
 
 # --- ingest_failures ---
@@ -375,7 +358,7 @@ def _event_row_to_dict(row: sqlite3.Row) -> dict:
     return d
 
 
-# --- 会話ペア再構成 (memories upsert / mokuroku 抽出入力用) ---
+# --- 会話ペア再構成 (memories upsert 用) ---
 
 
 def resolve_root_user_uuid(session_id: str, parent_uuid: str | None) -> str | None:
@@ -493,56 +476,3 @@ def reconstruct_pair(
             parts.append(r["text"])
     agent_text = "\n\n".join(parts)
     return user_text, agent_text, user_ts
-
-
-def fetch_conversation_events(
-    session_id: str, after_event_id: int | None = None
-) -> list[sqlite3.Row]:
-    """mokuroku抽出入力用。境界以降のuser/assistant本文イベントを時系列で返す。
-    compact summaryのuser_messageはユーザー発話ではないため除外する。"""
-    from .ingest.parser import COMPACT_SUMMARY_MARKER
-
-    sql = (
-        "SELECT id, type, text FROM events"
-        " WHERE session_id = ? AND type IN ('user_message', 'assistant_message')"
-        " AND is_sidechain = 0 AND text != ''"
-        " AND (payload_json IS NULL OR payload_json != ?)"
-    )
-    params: list = [session_id, COMPACT_SUMMARY_MARKER]
-    if after_event_id is not None:
-        sql += " AND id > ?"
-        params.append(after_event_id)
-    sql += " ORDER BY timestamp, id"
-    return get_conn().execute(sql, params).fetchall()
-
-
-def has_complete_pair_after(session_id: str, after_event_id: int | None) -> bool:
-    """境界以降に「user発話 → assistant text」の完結ペアがあるか (mokurokuトリガー条件)。
-
-    assistant単独 (境界前のuserへの続き発話) では発火させない。
-    抽出入力に user が含まれず空レンダリングを繰り返すのを防ぐ。"""
-    from .ingest.parser import COMPACT_SUMMARY_MARKER
-
-    row = (
-        get_conn()
-        .execute(
-            "SELECT 1 FROM events a"
-            " WHERE a.session_id = ? AND a.type = 'assistant_message'"
-            " AND a.is_sidechain = 0 AND a.text != '' AND a.id > ?"
-            " AND EXISTS ("
-            "   SELECT 1 FROM events u"
-            "   WHERE u.session_id = a.session_id AND u.type = 'user_message'"
-            "   AND u.is_sidechain = 0 AND u.text != ''"
-            "   AND (u.payload_json IS NULL OR u.payload_json != ?)"
-            "   AND u.id > ? AND u.id < a.id"
-            " ) LIMIT 1",
-            [
-                session_id,
-                after_event_id or 0,
-                COMPACT_SUMMARY_MARKER,
-                after_event_id or 0,
-            ],
-        )
-        .fetchone()
-    )
-    return row is not None
