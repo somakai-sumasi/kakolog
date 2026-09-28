@@ -109,8 +109,7 @@ cleanupPeriodDaysで削除するため、ソースが消えたmemoriesは再構�
 launchdでサーバーを常駐させた上で、HTTPトランスポートで登録する:
 
 ```bash
-# launchd登録 (初回のみ)
-cp ~/Library/LaunchAgents/com.somakai-sumasi.kakolog.plist ~/Library/LaunchAgents/
+# launchd登録 (初回のみ。plistの内容は hooks-setup.md 参照)
 launchctl load ~/Library/LaunchAgents/com.somakai-sumasi.kakolog.plist
 
 # MCP登録

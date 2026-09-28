@@ -139,12 +139,12 @@ wcost ~13,000 : プロジェクト固有名詞       → 未知語/固有名詞�
 
 | 要素 | 選定 | 備考 |
 |------|------|------|
-| 埋め込みモデル | [Ruri v3-30m](https://huggingface.co/cl-nagoya/ruri-v3-310m) (256次元) | 日本語特化。37Mパラメータで OpenAI text-embedding-3-large を上回る性能 |
+| 埋め込みモデル | [Ruri v3-30m](https://huggingface.co/cl-nagoya/ruri-v3-30m) (256次元) | 日本語特化。37Mパラメータで OpenAI text-embedding-3-large を上回る性能 |
 | リランカー | [japanese-reranker-tiny-v2](https://huggingface.co/hotchpotch/japanese-reranker-tiny-v2) (ONNX int8) | Ruri v3ベースの日本語Cross-Encoder |
 | DB | SQLite (FTS5 trigram + sqlite-vec) | 単一ファイル、外部サービス不要 |
 | 形態素解析 | MeCab (IPAdic) | チャンクフィルタリング時の重要語判定 |
 | Linter/Formatter | [Ruff](https://docs.astral.sh/ruff/) | `ruff check` + `ruff format` |
-| テスト | pytest + pytest-cov | ユニットテスト69件 |
+| テスト | pytest + pytest-cov | ユニットテスト79件 |
 | CI | GitHub Actions | PR・push時にlint + testを自動実行 |
 | Python | 3.11.11 | SQLite拡張対応ビルドが必要 |
 | パッケージ管理 | uv | |
@@ -182,7 +182,7 @@ uv sync
 
 ```bash
 # グローバルに登録（全プロジェクトで利用可能）
-claude mcp add -s user --transport http kakolog http://localhost:7377/mcp
+claude mcp add -s user --transport http kakolog http://127.0.0.1:7377/mcp
 ```
 
 ### CLI
@@ -206,7 +206,7 @@ GitHub ActionsのCIでPR・push時にlint + testが自動実行される。
 
 ### launchd自動起動 (macOS)
 
-`~/Library/LaunchAgents/com.kakolog.plist` を作成してサーバーを常駐させる。詳細は [hooks-setup.md](hooks-setup.md) を参照。
+`~/Library/LaunchAgents/com.somakai-sumasi.kakolog.plist` を作成してサーバーを常駐させる。詳細と旧push型 (SessionEnd hook方式) からの移行手順は [hooks-setup.md](hooks-setup.md) を参照。
 
 ## パフォーマンス
 
