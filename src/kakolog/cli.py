@@ -3,6 +3,7 @@
 import argparse
 import sys
 
+from .models import SearchScope
 from .repository import get_stats
 from .service.search import search
 
@@ -11,7 +12,7 @@ def _cmd_search(args: argparse.Namespace) -> None:
     results = search(
         args.query,
         limit=args.limit,
-        project_path=args.project,
+        scope=SearchScope.of(project_path=args.project),
         use_rerank=args.rerank,
         use_mmr=args.mmr,
     )
