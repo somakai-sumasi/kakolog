@@ -9,6 +9,10 @@ from sentence_transformers import CrossEncoder
 
 MODEL_NAME = "hotchpotch/japanese-reranker-tiny-v2"
 
+# モデル既定の8192トークンだと長文候補でattentionが数GBになり、
+# ONNX RuntimeのCPUアリーナが確保したまま解放しない (常駐プロセスで11GBまで膨張した)
+MAX_LENGTH = 512
+
 T = TypeVar("T")
 
 
@@ -30,6 +34,7 @@ class RerankCandidate(Generic[T]):
 def get_reranker() -> CrossEncoder:
     return CrossEncoder(
         MODEL_NAME,
+        max_length=MAX_LENGTH,
         backend="onnx",
         model_kwargs={
             "providers": ["CPUExecutionProvider"],
